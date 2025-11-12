@@ -152,6 +152,10 @@ export class ApiHttpService {
     const message = (body && (body.message || body.error)) || err.message || 'HTTP Error';
     return throwError(() => new ApiError(message, err.status, body));
   }
+
+  resolveUrl(url: string): string {
+    return this.normalizeUrl(url);
+  }
 }
 
 // 用法示例：

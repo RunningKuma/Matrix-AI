@@ -63,6 +63,14 @@ export type AiGenAnalysis = {
   learningSuggestions?: MatrixAnalysisProps
 }
 
+export type AiGenStreamStage = 'preparing' | 'codeAnalysis' | 'learningSuggestions'
+export type AiGenStreamEvent =
+  | { type: 'status'; stage: AiGenStreamStage; message: string }
+  | { type: 'chunk'; stage: 'codeAnalysis' | 'learningSuggestions'; delta: string }
+  | { type: 'stage-complete'; stage: 'codeAnalysis' | 'learningSuggestions' }
+  | { type: 'complete'; analysis: AiGenAnalysis }
+  | { type: 'error'; message: string }
+
 export type Analysis = {
   basic: BasicAnalysis
   aiGen?: AiGenAnalysis

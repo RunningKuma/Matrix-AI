@@ -1,8 +1,8 @@
 import { inject, Injectable } from "@angular/core";
 import { ApiHttpService } from "../../api/util/api-http.service";
 import { AssignId, CourseId } from "../../api/type/general";
-import { AiGenAnalysis, AssignData, BasicAnalysis, CodeFileInfo, CodeLanguage } from "../../api/type/assigment";
-import { catchError, of } from "rxjs";
+import { AiGenAnalysis, AiGenStreamEvent, AssignData, BasicAnalysis, CodeFileInfo, CodeLanguage } from "../../api/type/assigment";
+import { Observable, catchError, of } from "rxjs";
 import { NotificationService } from "../notification/notification.service";
 import { HttpErrorResponse } from "@angular/common/http";
 
@@ -76,5 +76,70 @@ export class AssignService {
         return of(undefined)
       })
     );
+  }
+
+  streamAnalysisAiGen$(courseId: CourseId, assignId: AssignId) {
+    const url = this.api.resolveUrl(`/courses/${courseId}/assignments/${assignId}/analysis/aiGen/stream`);
+
+    return new Observable<AiGenStreamEvent>(observer => {
+      const eventSource = new EventSource(url);
+
+      const parseData = (event: Event) => {
+        const messageEvent = event as MessageEvent<string>;
+        try {
+          return JSON.parse(messageEvent.data);
+        } catch {
+          return null;
+        }
+      };
+
+      eventSource.addEventListener('status', event => {
+        const payload = parseData(event);
+        if (!payload) return;
+        observer.next({ type: 'status', stage: payload.stage, message: payload.message });
+      });
+
+      eventSource.addEventListener('chunk', event => {
+        const payload = parseData(event);
+        if (!payload) return;
+        observer.next({ type: 'chunk', stage: payload.stage, delta: payload.delta });
+      });
+
+      eventSource.addEventListener('stage-complete', event => {
+        const payload = parseData(event);
+        if (!payload) return;
+        observer.next({ type: 'stage-complete', stage: payload.stage });
+      });
+
+      eventSource.addEventListener('error', event => {
+        const payload = parseData(event);
+        if (payload?.message) {
+          observer.next({ type: 'error', message: payload.message });
+        }
+        eventSource.close();
+        observer.complete();
+      });
+
+      eventSource.addEventListener('complete', event => {
+        const payload = parseData(event);
+        if (!payload) return;
+        observer.next({ type: 'complete', analysis: payload.analysis });
+        observer.complete();
+        eventSource.close();
+      });
+
+      eventSource.onerror = err => {
+        if (eventSource.readyState === EventSource.CLOSED) {
+          observer.complete();
+          return;
+        }
+        observer.error(err);
+        eventSource.close();
+      };
+
+      return () => {
+        eventSource.close();
+      };
+    });
   }
 }

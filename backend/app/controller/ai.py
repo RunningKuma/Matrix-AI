@@ -2,6 +2,7 @@ import json
 import logging
 
 from fastapi import HTTPException
+from fastapi.responses import StreamingResponse
 from tortoise import exceptions as torExceptions
 
 from app.models.assignment import Assignment as AssignmentModel, Analysis
@@ -132,4 +133,51 @@ class AIController:
             raise HTTPException(status_code=500, detail="Internal server error: JSON processing failed")
         except Exception as e:
             logging.error(f"Error occurred in getAiGen for assignment {assign_id}: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+    @staticmethod
+    def _sse_event(event: str, data: dict) -> bytes:
+        payload = json.dumps(data, ensure_ascii=False)
+        return f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
+
+    @classmethod
+    async def streamAiGen(cls, course_id: str, assign_id: str) -> StreamingResponse:
+        try:
+            assignment = await AssignmentModel.get(id=assign_id).prefetch_related("analysis", "submissions")
+
+            if assignment.end_date:
+                if assignment.end_date.tzinfo is None:
+                    end_date_utc = assignment.end_date.replace(tzinfo=timezone.utc)
+                else:
+                    end_date_utc = assignment.end_date.astimezone(timezone.utc)
+
+                if end_date_utc > datetime.now(timezone.utc):
+                    logging.warning(f"Attempt to access AI analysis before deadline for assignment {assign_id}")
+                    raise HTTPException(status_code=400, detail="Deadline not meet yet")
+
+            submissions = await assignment.submissions.all()
+            submited = bool(submissions)
+            if not submited:
+                logging.warning(f"Attempt to access AI analysis without submission for assignment {assign_id}")
+                raise HTTPException(status_code=403, detail="AI生成分析功能需要在提交作业后才能使用哦~")
+
+            async def event_generator():
+                async for event_name, payload in AIAnalysisGenerator.streamAiGen(assignment):
+                    yield cls._sse_event(event_name, payload)
+
+            return StreamingResponse(
+                event_generator(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        except HTTPException:
+            raise
+        except torExceptions.DoesNotExist:
+            logging.error(f"Assignment with id {assign_id} not found")
+            raise HTTPException(status_code=404, detail=f"Assignment with id {assign_id} not found")
+        except Exception as e:
+            logging.error(f"Error occurred while streaming AiGen for assignment {assign_id}: {str(e)}")
             raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")

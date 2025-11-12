@@ -2,8 +2,9 @@
 import os, logging
 import requests
 import json
+import asyncio
 from queue import Queue
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, AsyncGenerator
 
 from fastapi import HTTPException
 from openai import OpenAI
@@ -11,10 +12,11 @@ from pydantic import BaseModel, Field
 
 from app.controller.assignment import AssignmentController
 from app.constants.prompt import AIPrompt
-from app.models.assignment import AssignmentSubmission
+from app.models.assignment import Assignment as AssignmentModel, AssignmentSubmission
+from app.models.analysis import Analysis
 from app.models.user import User
 from app.schemas.assignment import (
-    AssignData, BasicAnalysis, CodeFileInfo, Complexity, MatrixAnalysisContent,
+    AiGenAnalysis, AssignData, BasicAnalysis, CodeFileInfo, Complexity, MatrixAnalysisContent,
     MatrixAnalysisProps, Submit, TestSample, TestSampleCreate, TestSubmitRequest,
     SubmitRequest
 )
@@ -60,7 +62,7 @@ class AI:
 
     # 从环境变量获取API密钥，提高安全性
     client = OpenAI(
-        api_key=os.getenv("OPENAI_API_KEY", "Your-api-key"),
+        api_key=os.getenv("OPENAI_API_KEY", "sk-b8dc10dafd2445a3b62830eb625634bf"),
         base_url=os.getenv(
             "OPENAI_BASE_URL",
             "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -75,7 +77,7 @@ class AI:
         def _create_completion():
             return cls.client.chat.completions.create(
                 model=cls.AIConfig.MODEL,
-                messages=cls.AIConfig.messages(prompt),
+                messages=cls.AIConfig.messages(prompt),  # type: ignore[arg-type]
                 max_tokens=cls.AIConfig.MAX_TOKENS,
                 temperature=cls.AIConfig.TEMPERATURE,
             )
@@ -86,6 +88,49 @@ class AI:
 
         return (response.choices[0].message.content
                 if response.choices[0].message.content else "")
+
+    @classmethod
+    async def stream_response(cls, prompt: str) -> AsyncGenerator[str, None]:
+        """以流式方式获取AI响应增量片段"""
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        sentinel = object()
+
+        def _worker() -> None:
+            try:
+                stream = cls.client.chat.completions.create(
+                    model=cls.AIConfig.MODEL,
+                    messages=cls.AIConfig.messages(prompt),  # type: ignore[arg-type]
+                    max_tokens=cls.AIConfig.MAX_TOKENS,
+                    temperature=cls.AIConfig.TEMPERATURE,
+                    stream=True,
+                )
+                for chunk in stream:
+                    try:
+                        delta = chunk.choices[0].delta.content if chunk.choices else None
+                    except (AttributeError, IndexError):
+                        delta = None
+                    if delta:
+                        asyncio.run_coroutine_threadsafe(queue.put(delta), loop)
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logging.error("AI stream_response worker error: %s", exc)
+                asyncio.run_coroutine_threadsafe(queue.put(exc), loop)
+            finally:
+                asyncio.run_coroutine_threadsafe(queue.put(sentinel), loop)
+
+        worker_future = loop.run_in_executor(None, _worker)
+
+        try:
+            while True:
+                item = await queue.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item  # type: ignore[misc]
+        finally:
+            await worker_future
 
     @classmethod
     async def _get_response(cls, prompt: str) -> str:
@@ -145,6 +190,132 @@ class AIQueue:
 
 class AIAnalysisGenerator:
     """AI分析生成器，提供各种类型的分析功能"""
+
+    @staticmethod
+    def _split_sections(raw: str) -> List[str]:
+        sections = [segment.strip() for segment in raw.split("---") if segment.strip()]
+        if not sections and raw.strip():
+            sections = [raw.strip()]
+        return sections
+
+    @classmethod
+    async def _build_analysis(cls, sections: List[str]) -> MatrixAnalysisProps:
+        if not sections:
+            return MatrixAnalysisProps(content=[], summary="", showInEditor=False)
+
+        titles = []
+        for content in sections:
+            try:
+                title = await AI.get_response(AIPrompt.TITLE(content))
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logging.error("Failed to generate title for analysis section: %s", exc)
+                title = "AI 生成"
+            titles.append(title.strip())
+
+        items = [
+            MatrixAnalysisContent(
+                title=title or "无标题",
+                content=content,
+                complexity=None,
+            )
+            for title, content in zip(titles, sections)
+        ]
+
+        return MatrixAnalysisProps(content=items, summary="", showInEditor=False)
+
+    @classmethod
+    async def streamAiGen(
+        cls,
+        assignment: AssignmentModel,
+    ) -> AsyncGenerator[tuple[str, Dict[str, Any]], None]:
+        async def _event_stream() -> AsyncGenerator[tuple[str, Dict[str, Any]], None]:
+            try:
+                assign_data: AssignData = await AssignmentController.get_assignment(assignment.id)
+
+                submitted_code = ""
+                if assign_data.submit and assign_data.submit.submitCode:
+                    submitted_code = assign_data.submit.submitCode[0].content
+
+                user = await User.filter(username=UserMatrixAI.username).first()
+                code_style = user.code_style if user else ""
+                knowledge_status = user.knowledge_status if user else ""
+
+                analysis_qs = await assignment.analysis.all()
+                analysis_record = analysis_qs[0] if analysis_qs else None
+
+                yield ("status", {"stage": "preparing", "message": "正在准备 AI 分析"})
+
+                yield ("status", {"stage": "codeAnalysis", "message": "正在生成代码分析"})
+                code_chunks: list[str] = []
+                try:
+                    async for delta in AI.stream_response(
+                        AIPrompt.CODEANALYSIS(
+                            assign_data.title,
+                            assign_data.description,
+                            submitted_code,
+                            code_style,
+                        )
+                    ):
+                        code_chunks.append(delta)
+                        yield ("chunk", {"stage": "codeAnalysis", "delta": delta})
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    logging.error("Streaming code analysis failed: %s", exc)
+                    yield ("error", {"message": str(exc)})
+                    return
+
+                code_text = "".join(code_chunks)
+                yield ("status", {"stage": "codeAnalysis", "message": "代码分析生成完成，正在整理"})
+                code_sections = cls._split_sections(code_text)
+                code_analysis = await cls._build_analysis(code_sections)
+                yield ("stage-complete", {"stage": "codeAnalysis"})
+
+                yield ("status", {"stage": "learningSuggestions", "message": "正在生成学习建议"})
+                learning_chunks: list[str] = []
+                try:
+                    async for delta in AI.stream_response(
+                        AIPrompt.LEARNING_SUGGESTIONS(
+                            assign_data.title,
+                            assign_data.description,
+                            submitted_code,
+                            knowledge_status,
+                        )
+                    ):
+                        learning_chunks.append(delta)
+                        yield ("chunk", {"stage": "learningSuggestions", "delta": delta})
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    logging.error("Streaming learning suggestions failed: %s", exc)
+                    yield ("error", {"message": str(exc)})
+                    return
+
+                learning_text = "".join(learning_chunks)
+                yield ("status", {"stage": "learningSuggestions", "message": "学习建议生成完成，正在整理"})
+                learning_sections = cls._split_sections(learning_text)
+                learning_analysis = await cls._build_analysis(learning_sections)
+                yield ("stage-complete", {"stage": "learningSuggestions"})
+
+                ai_gen = AiGenAnalysis(
+                    codeAnalysis=code_analysis,
+                    learningSuggestions=learning_analysis,
+                )
+
+                if analysis_record:
+                    analysis_record.code_analysis = code_analysis.model_dump_json()
+                    analysis_record.learning_suggestions = learning_analysis.model_dump_json()
+                    await analysis_record.save()
+                else:
+                    await Analysis.create(
+                        assignment=assignment,
+                        code_analysis=code_analysis.model_dump_json(),
+                        learning_suggestions=learning_analysis.model_dump_json(),
+                    )
+
+                yield ("complete", {"analysis": ai_gen.model_dump()})
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logging.error("Error during AI streaming for assignment %s: %s", assignment.id, exc)
+                yield ("error", {"message": str(exc)})
+
+        async for item in _event_stream():
+            yield item
 
     @classmethod
     async def genResolutions(

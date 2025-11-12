@@ -12,11 +12,19 @@ async def basic_analysis(
 ):
     return await AIController.getBasic(course_id, assign_id, re_gen=reGen)
 
-@ai_route.get("/courses/{course_id}/assignments/{assign_id}/analysis/aiGen")
+@ai_route.get("/courses/{course_id}/assignments/{assign_id}/analysis/aiGenimi")
 async def generate_analysis(
     course_id: str,
     assign_id: str,
 ):
     return await AIController.getAiGen(course_id, assign_id)
+
+
+@ai_route.get("/courses/{course_id}/assignments/{assign_id}/analysis/aiGen")
+async def stream_generate_analysis(
+    course_id: str,
+    assign_id: str,
+):
+    return await AIController.streamAiGen(course_id, assign_id)
 
 

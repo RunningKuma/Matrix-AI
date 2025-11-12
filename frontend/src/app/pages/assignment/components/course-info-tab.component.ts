@@ -11,6 +11,14 @@ import { NzIconModule } from "ng-zorro-antd/icon";
 import { NzTooltipModule } from "ng-zorro-antd/tooltip";
 import { SubmitScoreComponent } from "./submit-score.component";
 
+export interface AiGenStreamState {
+  stage: 'preparing' | 'codeAnalysis' | 'learningSuggestions' | 'finalizing' | 'completed' | 'error'
+  statusMessage?: string
+  codeAnalysisText: string
+  learningSuggestionsText: string
+  hasError?: boolean
+}
+
 @Component({
   selector: "course-info-tab",
   imports: [NzSplitterModule, NzTabsModule, MarkdownModule, DatePipe, NzProgressModule, NzCollapseModule, MatrixAnalyseComponent, NzIconModule, NzTooltipModule, SubmitScoreComponent],
@@ -79,10 +87,27 @@ import { SubmitScoreComponent } from "./submit-score.component";
               <matrix-analyse [analysis]="analysis.basic.knowledgeAnalysis"></matrix-analyse>
             }
             @if(!analysis.aiGen){
-              <section class="aiGen">
-                <p>想了解你提交代码的质量？<br/>想进一步学习更多相关知识点？</p>
-                <button (click)="onAnalysisAiGenRequest(true)">AI 个性分析</button>
-              </section>
+              @if(streamState){
+                <section class="aiStream" [class.error]="streamState.hasError">
+                  <p class="status">{{ streamState.statusMessage || 'AI 正在分析中...' }}</p>
+                  <div class="stream-section" [class.active]="streamState.stage === 'codeAnalysis'">
+                    <h4>AI 代码分析 (流式)</h4>
+                    <pre>{{ streamState.codeAnalysisText || '...' }}</pre>
+                  </div>
+                  <div class="stream-section" [class.active]="streamState.stage === 'learningSuggestions' || streamState.stage === 'finalizing'">
+                    <h4>学习建议 (流式)</h4>
+                    <pre>{{ streamState.learningSuggestionsText || '...' }}</pre>
+                  </div>
+                  @if(streamState.hasError){
+                    <button type="button" class="retry" (click)="onAnalysisAiGenRequest(true)">重新尝试</button>
+                  }
+                </section>
+              } @else {
+                <section class="aiGen">
+                  <p>想了解你提交代码的质量？<br/>想进一步学习更多相关知识点？</p>
+                  <button (click)="onAnalysisAiGenRequest(true)">AI 个性分析</button>
+                </section>
+              }
             }
             @else{
               @if(analysis.aiGen.codeAnalysis) {
@@ -234,6 +259,63 @@ import { SubmitScoreComponent } from "./submit-score.component";
       box-shadow: 0 2px 8px var(--color-shadow);
     }
   }
+
+  .aiStream{
+    padding: 16px;
+    border: 1px dashed var(--color-primary);
+    border-radius: var(--size-radius-sm);
+    background: #fafafa;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+
+    &.error{
+      border-color: #ff4d4f;
+    }
+
+    .status{
+      margin: 0;
+      font-weight: 500;
+      color: var(--color-primary);
+    }
+
+    .stream-section{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 8px;
+      border-radius: var(--size-radius-sm);
+      background: white;
+      border: 1px solid #f0f0f0;
+
+      &.active{
+        border-color: var(--color-primary);
+        box-shadow: 0 0 0 2px rgba(24, 144, 255, 0.1);
+      }
+
+      pre{
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-family: 'Consolas', 'Monaco', monospace;
+        background: #f6f8fa;
+        border-radius: var(--size-radius-sm);
+        padding: 8px;
+        max-height: 220px;
+        overflow-y: auto;
+      }
+    }
+
+    .retry{
+      align-self: flex-end;
+      padding: 6px 12px;
+      border-radius: var(--size-radius-sm);
+      background: var(--color-primary);
+      color: white;
+      border: none;
+      cursor: pointer;
+    }
+  }
   `],
   // styleUrl
 })
@@ -243,6 +325,7 @@ export class CourseInfoTabComponent implements OnInit, OnChanges {
   @Input() handleAnalysisRegen = () => { };
   @Input() onAnalysisAiGenRequest = (notify: boolean = false) => { };
   @Input() selectedTabIndex = signal(0);
+  @Input() streamState: AiGenStreamState | null = null;
 
   //! 暂不考虑更新，要看自己刷新⚫
   ddlGrant = signal(!this.assignData?.ddl || this.assignData?.ddl! > new Date());

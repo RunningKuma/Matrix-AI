@@ -1,6 +1,6 @@
 import { Component, inject, signal, WritableSignal, OnDestroy } from "@angular/core";
 import { NzSplitterModule } from "ng-zorro-antd/splitter";
-import { CourseInfoTabComponent } from "./components/course-info-tab.component";
+import { AiGenStreamState, CourseInfoTabComponent } from "./components/course-info-tab.component";
 import { Analysis, AssignData, CodeFileInfo, Submit } from "../../api/type/assigment";
 import { CodeEditorComponent } from "./components/code-editor.component";
 import { AssignId, CourseId } from "../../api/type/general";
@@ -17,7 +17,7 @@ import { NotificationService } from "../../services/notification/notification.se
   <div class="assignment-con">
     <nz-splitter>
       <nz-splitter-panel nzMin="100px" nzDefaultSize="30%" [nzCollapsible]="true">
-        <course-info-tab [assignData]="assignData()" [analysis]="analysis()" [handleAnalysisRegen]="handleAnalysisRegen" [onAnalysisAiGenRequest]="loadAnalysisAiGen" [selectedTabIndex]="selectedTabIndex" />
+  <course-info-tab [assignData]="assignData()" [analysis]="analysis()" [handleAnalysisRegen]="handleAnalysisRegen" [onAnalysisAiGenRequest]="loadAnalysisAiGen" [selectedTabIndex]="selectedTabIndex" [streamState]="aiGenStreamState()" />
       </nz-splitter-panel>
       <nz-splitter-panel nzMin="200px" nzDefaultSize="70%" [nzCollapsible]="true">
         <code-editor [codeFile]="codeFile()" [onSubmitRequest]="onSubmitRequest"/>
@@ -53,10 +53,21 @@ export class AssignmentComponent implements OnDestroy {
   assignData = signal<AssignData | undefined>(undefined);
   analysis = signal<Analysis | undefined>(undefined);
   codeFile: WritableSignal<CodeFileInfo> = signal(this._emptyCodeFile);
+  aiGenStreamState = signal<AiGenStreamState | null>(null);
 
   selectedTabIndex = signal(0);
 
   private subs: Subscription[] = [];
+  private aiGenStreamSub?: Subscription;
+
+  private createInitialStreamState(): AiGenStreamState {
+    return {
+      stage: 'preparing',
+      statusMessage: 'AI 正在准备分析...',
+      codeAnalysisText: '',
+      learningSuggestionsText: ''
+    };
+  }
 
   constructor() {
     // 监听路由参数变化后再加载数据，避免构造期 ID 为空
@@ -115,15 +126,116 @@ export class AssignmentComponent implements OnDestroy {
       return;
     }
 
-    const sub = this.assignService.getAnalysisAiGen$(this.courseId, this.assignId, notify).subscribe(data => {
-      const prev = this.analysis();
-      this.analysis.set({
-        basic: prev?.basic!,
-        aiGen: data
-      });
+    if (notify) {
+      this.notify.info("已经请求生成分析，预计要 1~2 分钟，请耐心等待")
+    }
+
+    this.selectedTabIndex.set(2);
+
+    const prevAnalysis = this.analysis();
+    this.analysis.set({
+      basic: prevAnalysis?.basic ?? {},
+      aiGen: undefined
     });
-    this.subs.push(sub);
-    this.notify.info("已经请求生成分析，预计要 1~2 分钟，请耐心等待")
+    this.aiGenStreamState.set(this.createInitialStreamState());
+
+    if (this.aiGenStreamSub) {
+      this.aiGenStreamSub.unsubscribe();
+    }
+
+    const streamSub = this.assignService.streamAnalysisAiGen$(this.courseId, this.assignId).subscribe({
+      next: event => {
+        switch (event.type) {
+          case 'status':
+            this.aiGenStreamState.update(state => {
+              if (!state) return state;
+              const nextStage: AiGenStreamState['stage'] = event.stage;
+              return {
+                ...state,
+                stage: nextStage,
+                statusMessage: event.message
+              };
+            });
+            break;
+          case 'chunk':
+            this.aiGenStreamState.update(state => {
+              if (!state) return state;
+              if (event.stage === 'codeAnalysis') {
+                return {
+                  ...state,
+                  stage: 'codeAnalysis',
+                  codeAnalysisText: state.codeAnalysisText + event.delta
+                };
+              }
+              return {
+                ...state,
+                stage: 'learningSuggestions',
+                learningSuggestionsText: state.learningSuggestionsText + event.delta
+              };
+            });
+            break;
+          case 'stage-complete':
+            this.aiGenStreamState.update(state => {
+              if (!state) return state;
+              const stage = event.stage === 'codeAnalysis' ? 'learningSuggestions' : 'finalizing';
+              const statusMessage = stage === 'learningSuggestions'
+                ? '代码分析完成，正在生成学习建议...'
+                : '学习建议完成，正在整理结果...';
+              return {
+                ...state,
+                stage,
+                statusMessage
+              };
+            });
+            break;
+          case 'error':
+            this.aiGenStreamState.update(state => {
+              const base: AiGenStreamState = state ?? {
+                stage: 'error',
+                statusMessage: event.message,
+                codeAnalysisText: '',
+                learningSuggestionsText: '',
+                hasError: true
+              };
+              return {
+                ...base,
+                stage: 'error',
+                statusMessage: event.message,
+                hasError: true
+              };
+            });
+            this.notify.error(event.message || 'AI 分析时发生错误');
+            this.aiGenStreamSub = undefined;
+            break;
+          case 'complete':
+            {
+              const prev = this.analysis();
+              this.analysis.set({
+                basic: prev?.basic ?? {},
+                aiGen: event.analysis
+              });
+              this.aiGenStreamState.set(null);
+              this.notify.success('AI 分析生成完成！');
+              this.aiGenStreamSub = undefined;
+            }
+            break;
+        }
+      },
+      error: () => {
+        this.aiGenStreamState.set({
+          stage: 'error',
+          statusMessage: 'AI 分析流式连接中断，请稍后重试。',
+          codeAnalysisText: '',
+          learningSuggestionsText: '',
+          hasError: true
+        });
+        this.notify.error('AI 分析流式连接中断，请稍后重试。');
+        this.aiGenStreamSub = undefined;
+      }
+    });
+
+    this.aiGenStreamSub = streamSub;
+    this.subs.push(streamSub);
   }
 
   // ngOnInit(): void {
